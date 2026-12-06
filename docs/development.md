@@ -49,7 +49,7 @@ formatter・型検査・lint・テスト・ビルドは開発環境で実行し�
 | 段 | コマンド | 所要 | 使う場面 |
 | --- | --- | --- | --- |
 | 単体 | `cargo test --locked --lib <名前>`、`npm --prefix client test` | 数秒 | 実装中（TDD）。プロセスやネットワークを使いません。 |
-| commit前 | `bash tests/verify-local.sh quick` | 約2分 | commitの前。整形・型検査・lint・単体・結合・画面（jsdomとブラウザ）。 |
+| commit前 | `bash tests/verify-local.sh quick` | 約2分 | commitの前。整形・型検査・lint・単体・結合・画面（Vitestとブラウザ）。 |
 | 全体 | `bash tests/verify-local.sh` | 約4分 | リリース（tag）するcommit。commit前の全項目に、公式OrcaSlicer・コンテナを加えます。 |
 
 commit前の成功を全体検証の成功と扱いません。全体検証は、必要なツールの不足や未実行を失敗にします。
@@ -63,8 +63,8 @@ bash tests/verify-local.sh
 
 commit前の段にはRust、Node.js、npm、curl、Python 3が必要です。全体にはDocker Engine、OpenSSL、sha256sumと、
 展開した[公式OrcaSlicer 2.4.2](slicing.md#orcaslicerの設定)も必要です。
-画面のブラウザ試験は、`bin/browser`がChrome for Testingの`chrome-headless-shell`と同じ版の`chromedriver`を
-`~/.cache/chrome-for-testing/<版>/`へ一度だけ取得して使います（版とSHA-256は`bin/browser`に固定）。
+画面のブラウザ試験は、`bin/browser`がChrome for Testingの`chrome-headless-shell`を
+`~/.cache/chrome-for-testing/<バージョン>/`へ一度だけ取得して使います（バージョンとSHA-256は`bin/browser`に固定）。
 依存の取得とコンテナのビルドにはネットワークを使います。
 
 スクリプトは独立した工程を同時に実行し、工程ごとの結果と所要を表示します。
@@ -83,12 +83,13 @@ Python 3は運用コード`packaging/release_notes.py`の外部契約をRustか�
 | --- | --- | --- |
 | Rustの単体 | `src/` の `#[cfg(test)]` | `cargo test --locked --lib` |
 | Rustの結合 | `tests/it/`（1つのテストバイナリ） | `cargo test --locked --test it` |
-| 画面（jsdom） | `client/src/**/*.test.ts`（画面全体は `client/src/pages/page.*.test.ts`） | `npm --prefix client test` |
+| 画面（DOM結合） | `client/src/**/*.test.ts`（画面全体は `client/src/pages/page.*.test.ts`） | `npm --prefix client test` |
 | 画面（ブラウザ） | `tests/page.rs`（`tests/support/`） | `cargo test --locked --test page` |
 
-画面の試験は、配置・大きさ・実際の色・WebGLの描画・本物の指やマウスの入力を測らないものをjsdomに置き、
+画面の試験は、配置・大きさ・実際の色・WebGLの描画・本物の指やマウスの入力を測らないものをVitest（既定`happy-dom`、互換都合があるファイルのみ`jsdom`）に置き、
 APIの応答は試験の中の偽物（`client/src/testing/`）で返します。ブラウザの試験は実際のバイナリが画面を配り、
-APIの応答は`tests/support/page.js`が試験の表で返します。ブラウザは1つで、試験を書いた順に流れます。
+APIの応答は`tests/support/page.js`が試験の表で返します。`chrome-headless-shell`を1プロセスだけ起動してCDP（WebSocket）へ直結し、
+最大4つの独立した`BrowserContext`で並列実行します。`CHROME_CDP_URL=ws://...`を指定すると起動済みのブラウザへ接続します。
 `cargo test --locked --test page -- <語>`で題に語を含む試験だけを流せます。
 
 結合テストは1件ごとに専用の一時DB・ポート・子プロセスを持ち、全件を並列に実行します。

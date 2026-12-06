@@ -8,7 +8,9 @@ export default mergeConfig(
       conditions: ["browser"],
     },
     test: {
-      environment: "jsdom",
+      environment: "happy-dom",
+      pool: "threads",
+      maxWorkers: 4,
       include: ["src/**/*.test.ts"],
     },
   }),

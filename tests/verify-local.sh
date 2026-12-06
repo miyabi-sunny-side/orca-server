@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Local validation in two sizes.
-#   quick  the pre-commit set: format, lint, unit, integration, the page in jsdom and the page
-#          in the browser (tests/page.rs, chrome-headless-shell that bin/browser fetches).
+#   quick  the pre-commit set: format, lint, unit, integration, the page in Vitest (happy-dom)
+#          and the page in the browser (tests/page.rs, chrome-headless-shell over CDP).
 #   full   everything (the default): quick plus official OrcaSlicer, the container image and
 #          its tests. Run it on the commit to release.
 # Independent stages run side by side; each writes its own log and the summary shows its time.
@@ -107,7 +107,10 @@ rust_checks() {
     cargo clippy --locked --all-targets --all-features -- -D warnings &&
     cargo test --locked --no-run
 }
-unit() { cargo test --locked --lib; }
+unit() {
+  cargo test --locked --lib &&
+    cargo test --locked --test cdp
+}
 # bin/browser, which fetches the browser of the page tests.
 scripts() { python3 -B bin/test_browser.py; }
 # These tests mostly wait for processes and sockets, so more of them run than there are cores.
@@ -122,7 +125,7 @@ official() {
   cargo test --locked --test it -- --ignored --nocapture \
     official_cli:: material_roles:: registry_flows::independent_printers
 }
-# One browser, the tests one after another (tests/page.rs).
+# One browser, parallel contexts over CDP (tests/page.rs).
 browser() { cargo test --locked --test page; }
 container_image() { docker build -t "$image" .; }
 container() {

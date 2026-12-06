@@ -1,24 +1,31 @@
 //! The page of the real binary in a real browser, for what only a browser's engine shows:
 //! where things lie and how big they are, what overflows, the colours, scrolling, the mouse
 //! and the finger as a person works them, and the shapes WebGL draws. The rest of the page is
-//! tested in jsdom (client/src/**/*.test.ts).
+//! tested in Vitest (`client/src/**/*.test.ts`).
 //!
-//! One browser and one server: the tests run one after another, in the order they are
-//! written, each on a page of no state in a window of 1280 by 720 in the light. What the page
-//! asks of the API the test answers (tests/support/page.js). `cargo test --test page --
-//! <words>` runs the tests whose titles hold any of the words; `--skip <words>` leaves those
-//! out.
+//! One `chrome-headless-shell` browser over CDP shared across up to four concurrent
+//! `BrowserContext`s, against one read-only server serving the embedded page. Each test gets
+//! an isolated context initialized to 1280 by 720 in the light theme, and answers API calls
+//! through `tests/support/page.js`. Set `CHROME_CDP_URL=ws://...` to reuse an already running
+//! `chrome-headless-shell`. `cargo test --test page -- <words>` runs the tests whose titles
+//! hold any of the words; `--skip <words>` leaves those out.
 #![allow(clippy::unwrap_used)] // helpers outside #[test] fns
 use serde_json::{Value, json};
 use std::{future::Future, pin::Pin, sync::Arc, time::Instant};
+use tokio::sync::Semaphore;
 
-use browser::Page;
+use browser::{Browser, Page};
 use server::Server;
 
 #[path = "support/browser.rs"]
 mod browser;
+#[path = "support/cdp.rs"]
+mod cdp;
 #[path = "support/server.rs"]
 mod server;
+
+/// Maximum number of concurrent `BrowserContext`s sharing the single browser process.
+const CONCURRENCY: usize = 4;
 
 type Run = Pin<Box<dyn Future<Output = ()> + Send>>;
 /// A test: its title, and what it does on the page of the server.
@@ -140,7 +147,7 @@ const TESTS: &[Test] = &[
 
 /// What every document of the page runs first: the stand-in for the API of the server.
 const PAGE_JS: &str = include_str!("support/page.js");
-/// The queue the jsdom tests use as well: one printer printing and eight jobs waiting.
+/// The queue the Vitest DOM tests use as well: one printer printing and eight jobs waiting.
 const QUEUE: &str = include_str!("../client/src/testing/queue.json");
 
 const LOOKS: [&str; 2] = ["dark", "light"];
@@ -1308,7 +1315,7 @@ async fn import_preview(page: Arc<Page>, server: Arc<Server>) {
     );
 }
 
-/// What each main screen reads, the same data as the jsdom audit (client/src/testing/screens.json).
+/// What each main screen reads, the same data as the Vitest audit (`client/src/testing/screens.json`).
 const SCREENS: &str = include_str!("../client/src/testing/screens.json");
 
 async fn screens_fit(page: Arc<Page>, server: Arc<Server>) {
@@ -2098,9 +2105,7 @@ async fn hover_preview(page: Arc<Page>, server: Arc<Server>) {
         Value::Null,
     )
     .await;
-    page.js("scrollTo(0, 0);", Value::Null).await;
-    page.until("back at the top", "return scrollY === 0;", Value::Null)
-        .await;
+    settle(&page).await;
     hover_gives_up(&page, &normal).await;
     hover_by_keyboard(&page, &server).await;
 }
@@ -2317,28 +2322,48 @@ async fn main() -> std::process::ExitCode {
         return std::process::ExitCode::SUCCESS;
     }
     let began = Instant::now();
-    let server = Arc::new(Server::start().await);
-    let page = Arc::new(Page::start(&[PAGE_JS]).await);
+    let (server, browser) = tokio::join!(Server::start(), Browser::start());
+    let server = Arc::new(server);
+    let browser = Arc::new(browser);
+    let limit = Arc::new(Semaphore::new(CONCURRENCY));
+
+    let mut handles = Vec::with_capacity(tests.len());
+    for &(title, test) in &tests {
+        let server = Arc::clone(&server);
+        let browser = Arc::clone(&browser);
+        let limit = Arc::clone(&limit);
+        handles.push(tokio::spawn(async move {
+            let _permit = limit.acquire_owned().await.expect("acquire context permit");
+            let page = Arc::new(browser.new_page(&[PAGE_JS]).await);
+            // each test begins on an isolated context at the app origin, 1280 by 720 in light
+            page.open(&server.url("/healthz")).await;
+            page.look("light", 1280, 720).await;
+            let began = Instant::now();
+            let ran = tokio::spawn(test(Arc::clone(&page), server)).await;
+            let took = began.elapsed().as_secs_f64();
+            page.close().await;
+            (title, ran, took)
+        }));
+    }
+
     let mut failed = Vec::new();
-    for (title, test) in &tests {
-        // each test begins on a page of no state, in a window of 1280 by 720 in the light
-        page.open(&server.url("/healthz")).await;
-        page.js("localStorage.clear(); sessionStorage.clear();", Value::Null)
-            .await;
-        page.look("light", 1280, 720).await;
-        let began = Instant::now();
-        let ran = tokio::spawn(test(page.clone(), server.clone())).await;
-        let took = began.elapsed().as_secs_f64();
+    for handle in handles {
+        let (title, ran, took) = handle.await.expect("join test task");
         match ran {
             Ok(()) => println!("test {title} ... ok ({took:.2}s)"),
             Err(error) => {
-                println!("test {title} ... FAILED: {}", said(&*error.into_panic()));
-                failed.push(*title);
+                println!(
+                    "test {title} ... FAILED ({took:.2}s): {}",
+                    said(&*error.into_panic())
+                );
+                failed.push(title);
             }
         }
     }
-    let page = Arc::try_unwrap(page).ok().unwrap();
-    page.close().await;
+    let browser = Arc::try_unwrap(browser)
+        .ok()
+        .expect("no test holds the browser any more");
+    browser.close().await;
     let seconds = began.elapsed().as_secs_f64();
     if failed.is_empty() {
         println!(

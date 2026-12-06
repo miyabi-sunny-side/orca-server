@@ -32,10 +32,13 @@ x509-cert = { version = "0.3.0", default-features = false, features = ["std"] }
 zip = { version = "8.6.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [dev-dependencies]
+futures-util = { version = "0.3.34", default-features = false, features = ["sink", "std"] }
 rmcp = { version = "3.1.2", features = ["client", "transport-streamable-http-client-reqwest"] }
 reqwest = { version = "0.13.5", default-features = false, features = ["blocking", "json", "multipart", "rustls"] }
+tokio-tungstenite = "0.30.0"
 
-# The page in a real browser: its own runner runs the tests one after another (tests/page.rs).
+# The page in a real browser: its own runner shares one browser across parallel contexts (tests/page.rs).
+# The path is named because the image build reads this manifest without tests/ (Dockerfile).
 [[test]]
 name = "page"
 path = "tests/page.rs"

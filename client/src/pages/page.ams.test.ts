@@ -123,13 +123,7 @@ it("compact AMS selection preserves editing during polling and changes start pri
   expect(
     api.to("PUT", "/api/printers/p1/ams/priority")[0].body.order[0].id,
   ).toBe("slot-0");
-  await fireEvent.click(material(1));
-  const search = await within(row(1)).findByRole<HTMLInputElement>(
-    "searchbox",
-    {
-      name: "材料を検索",
-    },
-  );
+  const search = await searchIn(1);
   await fireEvent.input(search, { target: { value: "Fixture" } });
   expect(
     await within(row(1)).findByRole("button", { name: /PLA 白.*Fixture/ }),
