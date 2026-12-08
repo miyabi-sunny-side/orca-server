@@ -1,7 +1,7 @@
 # MCPでプレート・材料・印刷キューを操作する
 
-Streamable HTTP対応のMCPクライアントから、プレートの保存・更新、製品と色、共通温度、AMSの対応と使用順、印刷キューの継続を操作できます。
-ブラウザと同じAPI・SQLiteを使います。キューへの追加・順序変更は画面から行います。
+Streamable HTTP対応のMCPクライアントから、プレートの保存・更新、製品と色、共通温度、AMSの対応と使用順、印刷キューへの追加・継続を操作できます。
+ブラウザと同じAPI・SQLiteを使います。順序変更や待機ジョブの削除は画面から行います。
 
 ## 接続
 
@@ -90,6 +90,33 @@ MCPからファイル本体をアップロードする操作はありません�
 未指定の温度差分は基本値に戻り、その製品の全色へ反映します。
 値の範囲、AMSの観測と台帳の違いは[材料管理](filaments.md)を参照してください。
 
+## 保存したプレートをキューへ追加する
+
+`plate_save`はプレートの保存だけを行い、キューへの追加や印刷開始は行いません。
+対象の実機が未確定なら`printers`の実機IDから選びます。同じ機種名だけで複数台を区別しないでください。
+
+まず`plate_admission`へ`{"printer_id":"対象の実機ID","plate_id":"プレートID"}`を渡し、`allowed`がtrueであることと現在の`plate_version`を確認します。
+追加できない場合は`reason`を確認し、材料設定・AMS装填・モデル構成などを見直してください。
+次に`queue_get`へ`{"printer_id":"対象の実機ID"}`を渡し、`epoch`・`generation`・`request_id`を取得して`queue_add`を呼びます。
+
+```json
+{
+  "printer_id": "対象の実機ID",
+  "epoch": "取得したepoch",
+  "generation": 0,
+  "request_id": "取得したrequest_id",
+  "plate_id": "プレートID",
+  "plate_version": 1
+}
+```
+
+成功時は`data`に更新後のキューが返り、`waiting`の末尾に追加したジョブ（`id`を含む）が入ります。
+受け入れ不可（材料未設定・機種別設定なし・台に乗らない・未装填・未同期など）や古い`plate_version`・`epoch`・`generation`は理由付きで拒否され、キューは変わりません。
+`queue_add`は待機末尾への追加だけを行い、印刷の開始や転送は行いません。印刷を始めるには空のビルドプレートを確認したうえで下の`queue_continue`を呼びます。
+
+結果が分からない場合は保存した引数をそのまま再送でき、同じ`request_id`で二重追加を防ぎます。
+409では`plate_admission`と`queue_get`を読み直して変化や理由を確認してください。
+
 ## 取り外したあとに次へ進む
 
 対象のプリンターが決まった会話では、「取り外したので次へ」の一度の指示で継続できます。
@@ -169,6 +196,7 @@ FINISH、再起動、画面表示だけでは次の印刷を始めません。�
 | `plate_options` | 任意の`machine`。所持機の機種/ノズル一覧と、指定機種の工程・材料・bed候補。プリンターの設定と材料の機種別設定に使います。 |
 | `plate_admission` | `printer_id`、`plate_id`。現在版の`plate_version`、実機が今使う給材元`feed`、`allowed`、`reason`。 |
 | `queue_get` | `printer_id`。現在ジョブ・待機先頭・可否・復旧できない理由・要求に使う識別値。 |
+| `queue_add` | `printer_id`、`epoch`、`generation: integer`、`request_id`、`plate_id`、`plate_version: integer`。保存済みプレートを待機末尾へ追加。印刷は開始しません。 |
 | `queue_continue` | `printer_id`、`epoch`、`generation: integer`、`request_id`、`next_job: string or null`、`removed_job: string or null`。開始・継続または最後の取り外し完了。 |
 | `printer_control` | `printer_id`、`control`（[本体の操作API](printer.md#本体の操作api)の`action`と項目）。一時停止・停止・温度・照明・ロードなど。利用者が対象機へ明示的に指示した場合だけ使います。 |
 | `queue_retry` | `printer_id`、`epoch`、`generation: integer`、`request_id`、`expected_job: string`。要確認ジョブを固定済み条件から新しい試行で再印刷。 |

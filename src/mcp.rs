@@ -72,6 +72,17 @@ struct Printer {
 }
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+struct QueueAdd {
+    printer_id: String,
+    epoch: String,
+    generation: i64,
+    request_id: String,
+    plate_id: String,
+    /// Current `plate_version` from `plate_admission` or `plate_get`.
+    plate_version: i64,
+}
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct Continue {
     printer_id: String,
     epoch: String,
@@ -562,6 +573,29 @@ impl Tools {
                 &["api", "queue"],
                 &[("printer_id", &a.printer_id)],
                 None,
+            )
+            .await,
+        )
+    }
+    #[tool(
+        description = "Append a saved plate to an explicit physical printer's waiting queue without starting printing. First check plate_admission (allowed and plate_version) and read queue_get for epoch, generation and request_id; use printers to resolve the physical printer rather than inferring from a machine model alone. Shares the REST queue add admission and concurrency guards (missing or unloaded material, missing machine material setting, models that do not fit the bed, unsynchronized printer, stale plate_version, stale epoch/generation and request_id replay). Returns the updated queue including the appended waiting job ID, or an error reason without modifying the queue. Never starts or transfers a print; use queue_continue after confirming the build plate is empty to start printing. On a lost response, resend the exact same arguments so request_id prevents duplicate addition. On 409, reread plate_admission and queue_get and report the changed state or refusal reason."
+    )]
+    async fn queue_add(&self, Parameters(a): Parameters<QueueAdd>) -> CallToolResult {
+        answer(
+            self.api(
+                Method::POST,
+                &["api", "queue"],
+                &[("printer_id", &a.printer_id)],
+                Some(json!({
+                    "epoch": a.epoch,
+                    "generation": a.generation,
+                    "request_id": a.request_id,
+                    "action": {
+                        "type": "add",
+                        "plate_id": a.plate_id,
+                        "plate_version": a.plate_version
+                    }
+                })),
             )
             .await,
         )

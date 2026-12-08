@@ -1108,3 +1108,604 @@ fn printer_controls_and_live_status_share_the_rest_api() {
     assert_eq!(controls.len(), 1, "invalid controls are not sent");
     assert_eq!(controls[0]["system"]["command"], "ledctrl");
 }
+
+fn add_args(q: &Value, plate_id: &str, plate_version: i64) -> Value {
+    json!({
+        "printer_id": "p1",
+        "epoch": q["epoch"],
+        "generation": q["generation"],
+        "request_id": q["request_id"],
+        "plate_id": plate_id,
+        "plate_version": plate_version,
+    })
+}
+
+fn waiting_summary(q: &Value) -> Vec<Value> {
+    q["waiting"]
+        .as_array()
+        .expect("waiting is a JSON array")
+        .iter()
+        .map(|job| {
+            json!({
+                "id": job["id"],
+                "plate_id": job["plate_id"],
+                "plate_version": job["plate_version"],
+                "name": job["name"],
+                "state": job["state"],
+            })
+        })
+        .collect()
+}
+
+async fn assert_queue_add_rejected(
+    client: &Client,
+    base: &str,
+    peer: &str,
+    args: Value,
+    expected_status: u64,
+    before: &Value,
+    context: &str,
+) {
+    let err = call(client, "queue_add", args, true).await;
+    assert_eq!(
+        err["status"], expected_status,
+        "{context}: expected status {expected_status}, got {err}"
+    );
+    assert!(
+        err["error"]
+            .as_str()
+            .is_some_and(|message| !message.is_empty()),
+        "{context}: refusal must include a reason: {err}"
+    );
+    let after = read(base, "/api/queue?printer_id=p1").await;
+    assert_eq!(
+        waiting_summary(&after),
+        waiting_summary(before),
+        "{context}: rejected queue_add must not modify waiting jobs"
+    );
+    assert_eq!(
+        after["generation"], before["generation"],
+        "{context}: rejected queue_add must not advance queue generation"
+    );
+    assert_eq!(
+        read(peer, "").await["count"],
+        0,
+        "{context}: rejected queue_add must not send print commands"
+    );
+}
+
+async fn check_queue_add_guard_rejections(
+    client: &Client,
+    base: &str,
+    peer: &str,
+    before: &Value,
+    valid_plate: &Value,
+) {
+    let valid_id = valid_plate["id"].as_str().expect("plate has string id");
+    let valid_ver = valid_plate["version"]
+        .as_i64()
+        .expect("plate has integer version");
+    let base_args = add_args(before, valid_id, valid_ver);
+
+    let mut bad_printer = base_args.clone();
+    bad_printer["printer_id"] = json!("not-a-printer");
+    assert_queue_add_rejected(
+        client,
+        base,
+        peer,
+        bad_printer,
+        404,
+        before,
+        "unknown printer",
+    )
+    .await;
+
+    let mut bad_plate = base_args.clone();
+    bad_plate["plate_id"] = json!("not-a-plate");
+    assert_queue_add_rejected(client, base, peer, bad_plate, 404, before, "unknown plate").await;
+
+    let mut extra = base_args.clone();
+    extra["start"] = json!(true);
+    let invalid = client
+        .call_tool(
+            CallToolRequestParams::new("queue_add")
+                .with_arguments(extra.as_object().expect("args object").clone()),
+        )
+        .await;
+    assert!(
+        invalid.is_err() || invalid.expect("result").is_error == Some(true),
+        "unknown field must be rejected"
+    );
+
+    let mut stale_ver = base_args.clone();
+    stale_ver["plate_version"] = json!(valid_ver - 1);
+    assert_queue_add_rejected(
+        client,
+        base,
+        peer,
+        stale_ver,
+        409,
+        before,
+        "stale plate version",
+    )
+    .await;
+
+    let mut stale_epoch = base_args.clone();
+    stale_epoch["epoch"] = json!("old-epoch");
+    assert_queue_add_rejected(client, base, peer, stale_epoch, 409, before, "stale epoch").await;
+
+    let mut stale_gen = base_args.clone();
+    stale_gen["generation"] = json!(before["generation"].as_i64().expect("gen") - 1);
+    assert_queue_add_rejected(
+        client,
+        base,
+        peer,
+        stale_gen,
+        409,
+        before,
+        "stale generation",
+    )
+    .await;
+
+    let mut bad_req = base_args;
+    bad_req["request_id"] = json!("not-a-uuid");
+    assert_queue_add_rejected(
+        client,
+        base,
+        peer,
+        bad_req,
+        400,
+        before,
+        "invalid request_id",
+    )
+    .await;
+}
+
+async fn save_cube_plate(client: &Client, name: &str, quantity: u64, filament_id: &Value) -> Value {
+    call(
+        client,
+        "plate_save",
+        json!({"plate":{
+            "name": name,
+            "models": [{"name":"parts/cube.stl","source":"parts/cube.stl","quantity":quantity}],
+            "conditions": {"filament_id": filament_id},
+        }}),
+        false,
+    )
+    .await["data"]
+        .clone()
+}
+
+async fn check_queue_add_material_rejections(
+    client: &Client,
+    base: &str,
+    peer: &str,
+    before: &Value,
+) {
+    let prod = call(
+        client,
+        "filament_product_save",
+        json!({"data":{"name":"Unloaded PLA","vendor":"Bambu Lab","material":"PLA","bambu_filament_id":"GFA01"}}),
+        false,
+    )
+    .await["data"]
+        .clone();
+    let color = call(
+        client,
+        "filament_color_save",
+        json!({"product_id":prod["id"],"data":{"name":"Purple","color":"800080FF"}}),
+        false,
+    )
+    .await["data"]
+        .clone();
+    let plate = save_cube_plate(client, "Unloaded plate", 2, &color["id"]).await;
+    let args = add_args(
+        before,
+        plate["id"].as_str().expect("id"),
+        plate["version"].as_i64().expect("version"),
+    );
+    assert_queue_add_rejected(
+        client,
+        base,
+        peer,
+        args.clone(),
+        409,
+        before,
+        "missing machine material setting",
+    )
+    .await;
+
+    call(
+        client,
+        "filament_setting_save",
+        json!({"product_id":prod["id"],"data":{
+            "machine_profile_key":"Bambu Lab P1S 0.4 nozzle",
+            "base_profile_key":"Generic PLA High Speed @BBL X1C",
+            "overrides_json":{"nozzle_temperature":215}
+        }}),
+        false,
+    )
+    .await;
+    assert_eq!(
+        call(
+            client,
+            "plate_admission",
+            json!({"printer_id":"p1","plate_id":plate["id"]}),
+            false,
+        )
+        .await["data"]["allowed"],
+        false,
+        "plate with unloaded material is not admitted"
+    );
+    assert_queue_add_rejected(client, base, peer, args, 409, before, "unloaded material").await;
+}
+
+async fn check_queue_add_fit_and_sync_rejections(
+    client: &Client,
+    base: &str,
+    peer: &str,
+    before: &Value,
+    valid_plate: &Value,
+    loaded_filament: &Value,
+) {
+    let unfit_plate = save_cube_plate(client, "Too many parts", 3, loaded_filament).await;
+    let unfit_id = unfit_plate["id"].as_str().expect("unfit id");
+    wait_value(
+        base,
+        &format!("/api/plates/{unfit_id}/slice"),
+        "/printers/0/reason",
+        json!("unfit"),
+    )
+    .await;
+    assert_eq!(
+        call(
+            client,
+            "plate_admission",
+            json!({"printer_id":"p1","plate_id":unfit_id}),
+            false,
+        )
+        .await["data"]["allowed"],
+        false,
+        "unfit plate is not admitted"
+    );
+    assert_queue_add_rejected(
+        client,
+        base,
+        peer,
+        add_args(
+            before,
+            unfit_id,
+            unfit_plate["version"].as_i64().expect("unfit version"),
+        ),
+        409,
+        before,
+        "unfit plate",
+    )
+    .await;
+
+    control(peer, json!({"disconnect": true})).await;
+    wait_value(
+        base,
+        "/api/queue?printer_id=p1",
+        "/printer/synchronized",
+        json!(false),
+    )
+    .await;
+    assert_queue_add_rejected(
+        client,
+        base,
+        peer,
+        add_args(
+            before,
+            valid_plate["id"].as_str().expect("plate id"),
+            valid_plate["version"].as_i64().expect("plate version"),
+        ),
+        409,
+        before,
+        "unsynchronized printer",
+    )
+    .await;
+    control(peer, json!({})).await;
+    wait_value(
+        base,
+        "/api/queue?printer_id=p1",
+        "/printer/synchronized",
+        json!(true),
+    )
+    .await;
+}
+
+async fn check_queue_add_first_and_replay(
+    client: &Client,
+    base: &str,
+    plate_a: &Value,
+) -> (Value, String, Value) {
+    let adm_a = call(
+        client,
+        "plate_admission",
+        json!({"printer_id":"p1","plate_id":plate_a["id"]}),
+        false,
+    )
+    .await["data"]
+        .clone();
+    assert_eq!(adm_a["allowed"], true, "plate A is admitted: {adm_a}");
+    let q = call(client, "queue_get", json!({"printer_id":"p1"}), false).await["data"].clone();
+    let first_req = add_args(
+        &q,
+        plate_a["id"].as_str().expect("plate A id"),
+        adm_a["plate_version"].as_i64().expect("plate A version"),
+    );
+    let (one, two) = tokio::join!(
+        call(client, "queue_add", first_req.clone(), false),
+        call(client, "queue_add", first_req.clone(), false)
+    );
+    let three = call(client, "queue_add", first_req.clone(), false).await;
+    for res in [&one, &two, &three] {
+        assert_eq!(
+            res["data"]["waiting"]
+                .as_array()
+                .expect("waiting array")
+                .len(),
+            1,
+            "replayed queue_add must not duplicate the job: {res}"
+        );
+        assert!(
+            res["data"]["current"].is_null(),
+            "queue_add must not start printing"
+        );
+    }
+    let first_job_id = one["data"]["waiting"][0]["id"]
+        .as_str()
+        .expect("appended job has id")
+        .to_owned();
+    assert_eq!(
+        two["data"]["waiting"][0]["id"], first_job_id,
+        "concurrent replay returns same job"
+    );
+    assert_eq!(
+        three["data"]["waiting"][0]["id"], first_job_id,
+        "sequential replay returns same job"
+    );
+    let rest = read(base, "/api/queue?printer_id=p1").await;
+    assert_eq!(
+        rest["waiting"][0]["id"], first_job_id,
+        "REST GET /api/queue reflects the added job"
+    );
+    assert_eq!(
+        rest["waiting"][0]["plate_id"], plate_a["id"],
+        "REST GET /api/queue has the added plate_id"
+    );
+    (first_req, first_job_id, rest)
+}
+
+async fn check_queue_add_second_and_conflicts(
+    client: &Client,
+    base: &str,
+    peer: &str,
+    first_req: Value,
+    first_job_id: &str,
+    rest_after_first: &Value,
+    loaded_filament: &Value,
+) {
+    let mut plate_b = save_cube_plate(client, "Queue Add B", 2, loaded_filament).await;
+    let mut reused_req = first_req;
+    reused_req["plate_id"] = plate_b["id"].clone();
+    assert_queue_add_rejected(
+        client,
+        base,
+        peer,
+        reused_req,
+        409,
+        rest_after_first,
+        "reused request_id with different plate",
+    )
+    .await;
+
+    let old_b_version = plate_b["version"].as_i64().expect("old version");
+    let mut edit_b = crate::common::edit(&plate_b);
+    edit_b["name"] = json!("Queue Add B v2");
+    plate_b = call(
+        client,
+        "plate_save",
+        json!({"id":plate_b["id"],"plate":edit_b}),
+        false,
+    )
+    .await["data"]
+        .clone();
+    let q2 = call(client, "queue_get", json!({"printer_id":"p1"}), false).await["data"].clone();
+    assert_queue_add_rejected(
+        client,
+        base,
+        peer,
+        add_args(
+            &q2,
+            plate_b["id"].as_str().expect("plate B id"),
+            old_b_version,
+        ),
+        409,
+        rest_after_first,
+        "stale plate_b version after edit",
+    )
+    .await;
+    let adm_b = call(
+        client,
+        "plate_admission",
+        json!({"printer_id":"p1","plate_id":plate_b["id"]}),
+        false,
+    )
+    .await["data"]
+        .clone();
+    let added_b = call(
+        client,
+        "queue_add",
+        add_args(
+            &q2,
+            plate_b["id"].as_str().expect("plate B id"),
+            adm_b["plate_version"].as_i64().expect("plate B version"),
+        ),
+        false,
+    )
+    .await["data"]
+        .clone();
+    let rest_after_second = read(base, "/api/queue?printer_id=p1").await;
+    assert_eq!(
+        added_b["waiting"].as_array().expect("waiting").len(),
+        2,
+        "second queue_add appends to waiting tail"
+    );
+    assert_eq!(
+        added_b["waiting"][0]["id"], first_job_id,
+        "first job stays at head"
+    );
+    assert_eq!(
+        added_b["waiting"][1]["plate_id"], plate_b["id"],
+        "second job is at tail"
+    );
+    assert_eq!(
+        waiting_summary(&rest_after_second),
+        waiting_summary(&added_b),
+        "REST GET /api/queue matches MCP queue_add result"
+    );
+    assert!(rest_after_second["current"].is_null(), "no job started");
+    assert_eq!(read(peer, "").await["count"], 0, "no print command sent");
+}
+
+#[test]
+fn queue_add_shares_rest_admission_guards_and_replay_detection() {
+    let mut rig = crate::common::Rig::new("mcp-queue-add");
+    rig.launch();
+    rig.seed();
+    let controller = rig.control();
+    let peer = controller.base.clone();
+    let base = rig.base.clone();
+    let loaded_filament = rig.materials[0]["id"].clone();
+    tokio::runtime::Runtime::new()
+        .expect("tokio runtime starts")
+        .block_on(async {
+            let client = ()
+                .serve(StreamableHttpClientTransport::from_uri(format!(
+                    "{base}/mcp"
+                )))
+                .await
+                .expect("MCP client connects");
+            let tools = client.list_all_tools().await.expect("tools/list succeeds");
+            assert!(
+                tools.iter().any(|tool| tool.name == "queue_add"),
+                "tools/list exposes queue_add"
+            );
+
+            let plate_a = save_cube_plate(&client, "Queue Add A", 2, &loaded_filament).await;
+            let before = read(&base, "/api/queue?printer_id=p1").await;
+            check_queue_add_guard_rejections(&client, &base, &peer, &before, &plate_a).await;
+            check_queue_add_material_rejections(&client, &base, &peer, &before).await;
+            check_queue_add_fit_and_sync_rejections(
+                &client,
+                &base,
+                &peer,
+                &before,
+                &plate_a,
+                &loaded_filament,
+            )
+            .await;
+            let (first_req, first_job_id, rest_after_first) =
+                check_queue_add_first_and_replay(&client, &base, &plate_a).await;
+            check_queue_add_second_and_conflicts(
+                &client,
+                &base,
+                &peer,
+                first_req,
+                &first_job_id,
+                &rest_after_first,
+                &loaded_filament,
+            )
+            .await;
+            client.cancel().await.expect("MCP client shuts down");
+        });
+    assert!(
+        rig.broker.prints().is_empty() && rig.ftp.uploads().is_empty(),
+        "queue_add must never send print or upload commands"
+    );
+}
+
+#[test]
+fn queue_add_then_continue_starts_only_on_continue() {
+    let mut rig = crate::common::Rig::new("mcp-queue-add-continue");
+    rig.launch();
+    rig.seed();
+    let controller = rig.control();
+    let peer = controller.base.clone();
+    let base = rig.base.clone();
+    let loaded_filament = rig.materials[0]["id"].clone();
+    tokio::runtime::Runtime::new()
+        .expect("tokio runtime starts")
+        .block_on(async {
+            let client = ()
+                .serve(StreamableHttpClientTransport::from_uri(format!(
+                    "{base}/mcp"
+                )))
+                .await
+                .expect("MCP client connects");
+            let plate = call(
+                &client,
+                "plate_save",
+                json!({"plate":{
+                    "name":"Add Then Print",
+                    "models":[{"name":"parts/cube.stl","source":"parts/cube.stl","quantity":2}],
+                    "conditions":{"filament_id":loaded_filament}
+                }}),
+                false,
+            )
+            .await["data"]
+                .clone();
+            let adm = call(
+                &client,
+                "plate_admission",
+                json!({"printer_id":"p1","plate_id":plate["id"]}),
+                false,
+            )
+            .await["data"]
+                .clone();
+            assert_eq!(adm["allowed"], true, "plate is admitted");
+            let q =
+                call(&client, "queue_get", json!({"printer_id":"p1"}), false).await["data"].clone();
+            let queued = call(
+                &client,
+                "queue_add",
+                add_args(
+                    &q,
+                    plate["id"].as_str().expect("plate id"),
+                    adm["plate_version"].as_i64().expect("plate version"),
+                ),
+                false,
+            )
+            .await["data"]
+                .clone();
+            assert_eq!(
+                queued["waiting"].as_array().expect("waiting").len(),
+                1,
+                "one waiting job"
+            );
+            assert_eq!(
+                read(&peer, "").await["count"],
+                0,
+                "queue_add does not start printing"
+            );
+
+            let next_q =
+                call(&client, "queue_get", json!({"printer_id":"p1"}), false).await["data"].clone();
+            assert_eq!(next_q["allowed"]["next"], true, "queued job can be started");
+            call(&client, "queue_continue", continuation(&next_q), false).await;
+            wait_value(&peer, "", "/count", json!(1)).await;
+            client.cancel().await.expect("MCP client shuts down");
+        });
+    assert_eq!(
+        rig.broker.prints().len(),
+        1,
+        "print starts only after queue_continue"
+    );
+    assert_eq!(
+        rig.ftp.uploads().len(),
+        1,
+        "upload happens only after queue_continue"
+    );
+}
