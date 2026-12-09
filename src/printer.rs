@@ -1537,6 +1537,123 @@ fn tls_detail(error: &rumqttc::ConnectionError) -> Option<String> {
     }
 }
 
+/// Connection attempt timeout covering TCP, TLS handshake and MQTT CONNACK.
+const CONNECT_TIMEOUT_SECS: u64 = 8;
+/// Wait between MQTT reconnection attempts.
+const RECONNECT_DELAY: Duration = Duration::from_secs(5);
+/// Interval between automatic `pushall` retries while subscribed but unsynchronized.
+const SYNC_RETRY_INTERVAL: Duration = Duration::from_secs(5);
+/// Maximum time a subscribed connection may stay unsynchronized before reconnecting.
+const SYNC_TIMEOUT: Duration = Duration::from_secs(20);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SyncAction {
+    None,
+    RequestSnapshot,
+    Reconnect,
+}
+
+#[derive(Default)]
+struct SyncWatch {
+    unsynchronized_since: Option<std::time::Instant>,
+    last_request_at: Option<std::time::Instant>,
+}
+
+impl SyncWatch {
+    fn subscribed(&mut self, now: std::time::Instant) {
+        self.unsynchronized_since = Some(now);
+        self.last_request_at = Some(now);
+    }
+
+    fn synchronized(&mut self) {
+        self.unsynchronized_since = None;
+        self.last_request_at = None;
+    }
+
+    fn evaluate(
+        &mut self,
+        subscribed: bool,
+        synchronized: bool,
+        now: std::time::Instant,
+    ) -> SyncAction {
+        if !subscribed {
+            return SyncAction::None;
+        }
+        if synchronized {
+            self.synchronized();
+            return SyncAction::None;
+        }
+        let since = *self.unsynchronized_since.get_or_insert(now);
+        if now.saturating_duration_since(since) >= SYNC_TIMEOUT {
+            return SyncAction::Reconnect;
+        }
+        let should_request = match self.last_request_at {
+            None => true,
+            Some(last) => now.saturating_duration_since(last) >= SYNC_RETRY_INTERVAL,
+        };
+        if should_request {
+            self.last_request_at = Some(now);
+            SyncAction::RequestSnapshot
+        } else {
+            SyncAction::None
+        }
+    }
+}
+
+enum LinkEvent {
+    Connected,
+    Subscribed(bool),
+    Publish(rumqttc::Publish),
+    Disconnected(&'static str, Option<String>),
+}
+
+/// Drives one `rumqttc::EventLoop` on its own task so `poll()` is never cancelled by `select!`.
+/// Dropping this guard aborts the task and tears down the socket and pending queues immediately.
+struct EventPump {
+    events: mpsc::Receiver<LinkEvent>,
+    task: tokio::task::AbortHandle,
+}
+
+impl EventPump {
+    fn spawn(mut event_loop: rumqttc::EventLoop) -> Self {
+        let (tx, rx) = mpsc::channel(32);
+        let task = tokio::spawn(async move {
+            loop {
+                let message = match event_loop.poll().await {
+                    Ok(Event::Incoming(Incoming::ConnAck(_))) => LinkEvent::Connected,
+                    Ok(Event::Incoming(Incoming::SubAck(ack))) => LinkEvent::Subscribed(
+                        ack.return_codes.len() == 1
+                            && matches!(ack.return_codes[0], SubscribeReasonCode::Success(_)),
+                    ),
+                    Ok(Event::Incoming(Incoming::Publish(publish))) => LinkEvent::Publish(publish),
+                    Ok(_) => continue,
+                    // Never log library errors or packets: they may contain credentials.
+                    Err(error) => {
+                        let _ = tx
+                            .send(LinkEvent::Disconnected(
+                                classify(&error),
+                                tls_detail(&error),
+                            ))
+                            .await;
+                        break;
+                    }
+                };
+                if tx.send(message).await.is_err() {
+                    break;
+                }
+            }
+        })
+        .abort_handle();
+        Self { events: rx, task }
+    }
+}
+
+impl Drop for EventPump {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
 #[allow(clippy::too_many_lines)] // One select loop owns the connection and its requests.
 async fn run(
     options: MqttOptions,
@@ -1556,111 +1673,129 @@ async fn run(
     // the connection: only the start command itself is never carried over.
     let mut waiting: Option<(String, u64)> = None;
     loop {
-        // New queues on reconnect: requests from a lost connection are never replayed.
-        let (client, mut events) = AsyncClient::new(options.clone(), 8);
-        events.network_options.set_connection_timeout(5);
-        let mut refresh = tokio::time::interval(Duration::from_mins(5));
-        refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut subscribed = false;
         let mut pending: Pending = Vec::new();
-        let mut tick = tokio::time::interval(Duration::from_secs(1));
         // Why this connection ended, as a safe category.
-        let (reason, detail) = loop {
-            tokio::select! {
-                event = events.poll() => match event {
-                    Ok(Event::Incoming(Incoming::ConnAck(_))) => {
-                        let mut state = state.lock().await;
-                        state.connected();
-                        state.link.connected(now());
-                        crate::journal::event(&printer, Some(state.epoch), "connection", serde_json::json!({"event":"connected"}));
-                        tracing::info!(printer, epoch = state.epoch, "P1 MQTT connected; requesting a full report");
-                        drop(state);
-                        if client.try_subscribe(&report, QoS::AtMostOnce).is_err() { break ("subscribe", None); }
-                    }
-                    Ok(Event::Incoming(Incoming::SubAck(ack))) => {
-                        let ok = ack.return_codes.len() == 1 && matches!(ack.return_codes[0], SubscribeReasonCode::Success(_));
-                        crate::journal::event(&printer, Some(state.lock().await.epoch), "connection", serde_json::json!({"event":"subscribed","ok":ok}));
-                        if !ok { break ("subscribe", None); }
-                        subscribed = true;
-                        if !snapshot(&printer, &state, &client, &request, "subscribed").await { break ("publish", None); }
-                        request_version(&client, &request, &printer, state.lock().await.epoch);
-                        refresh.reset();
-                    }
-                    Ok(Event::Incoming(Incoming::Publish(message))) if subscribed && message.topic == report && !message.retain => {
-                        if !pending.is_empty() && let Ok(value) = serde_json::from_slice(&message.payload) {
-                            answer(&mut pending, &value);
+        // Scope the client and event pump inside this block so they are aborted and dropped
+        // before recording disconnect or sleeping for reconnect.
+        let (reason, detail) = {
+            // New queues on reconnect: requests from a lost connection are never replayed.
+            let (client, mut events) = AsyncClient::new(options.clone(), 8);
+            events
+                .network_options
+                .set_connection_timeout(CONNECT_TIMEOUT_SECS);
+            let mut pump = EventPump::spawn(events);
+            let mut subscribed = false;
+            let mut sync_watch = SyncWatch::default();
+            let mut tick = tokio::time::interval(Duration::from_secs(1));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    event = pump.events.recv() => match event {
+                        Some(LinkEvent::Connected) => {
+                            let mut state = state.lock().await;
+                            state.connected();
+                            state.link.connected(now());
+                            crate::journal::event(&printer, Some(state.epoch), "connection", serde_json::json!({"event":"connected"}));
+                            tracing::info!(printer, epoch = state.epoch, "P1 MQTT connected; requesting a full report");
+                            drop(state);
+                            if client.try_subscribe(&report, QoS::AtMostOnce).is_err() { break ("subscribe", None); }
                         }
-                        let mut state = state.lock().await;
-                        on_report(&printer, &mut state, inventory.as_ref(), &message.payload).await;
-                        log_phase(&printer, &mut last_phase, &state);
-                    }
-                    Ok(_) => {},
-                    // Never log library errors or packets: they may contain credentials.
-                    Err(error) => break (classify(&error), tls_detail(&error)),
-                },
-                Some(command) = starts.recv() => {
-                    let command = match command {
-                        Request::Snapshot { response } => {
-                            let _ = response.send(manual_snapshot(&printer, &state, &client, &request, subscribed).await);
-                            continue;
+                        Some(LinkEvent::Subscribed(ok)) => {
+                            crate::journal::event(&printer, Some(state.lock().await.epoch), "connection", serde_json::json!({"event":"subscribed","ok":ok}));
+                            if !ok { break ("subscribe", None); }
+                            subscribed = true;
+                            if !snapshot(&printer, &state, &client, &request, "subscribed").await { break ("publish", None); }
+                            request_version(&client, &request, &printer, state.lock().await.epoch);
+                            sync_watch.subscribed(std::time::Instant::now());
                         }
-                        Request::Control { message, response } => {
-                            if subscribed {
-                                let payload = message.payload.to_string();
-                                let queued = client.try_publish(&request, QoS::AtMostOnce, false, payload.clone()).is_ok();
-                                crate::journal::request(&printer, state.lock().await.epoch, payload.as_bytes(), queued);
-                                if queued { pending.push((message, response, now())); }
-                                else { let _ = response.send(Err(Error::Unavailable("Control was not queued; check the printer connection"))); }
-                            } else {
-                                let _ = response.send(Err(Error::Conflict("Printer is not connected; check its power and network")));
+                        Some(LinkEvent::Publish(message)) if subscribed && message.topic == report && !message.retain => {
+                            if !pending.is_empty() && let Ok(value) = serde_json::from_slice(&message.payload) {
+                                answer(&mut pending, &value);
                             }
-                            continue;
+                            let mut state = state.lock().await;
+                            on_report(&printer, &mut state, inventory.as_ref(), &message.payload).await;
+                            if state.status(now()).synchronized {
+                                sync_watch.synchronized();
+                            }
+                            log_phase(&printer, &mut last_phase, &state);
                         }
-                        other => other,
-                    };
-                    let mut state = state.lock().await;
-                    let status=state.status(now());
-                    let id=match command {
-                        Request::Start(id) => id,
-                        Request::Snapshot { .. } | Request::Control { .. } => unreachable!("handled before locking"),
-                        Request::AutoRefill{enabled,epoch,response} => {
-                            let result=if response.is_closed() || !subscribed || state.epoch!=epoch || !status.synchronized || status.auto_refill.supported!=Some(true) {
-                                Err(Error::Conflict("Printer connection or auto refill support changed"))
-                            } else {
-                                queue_refill(&client,&request,enabled,&printer,state.epoch)
-                            };
-                            let _=response.send(result);
-                            continue;
-                        },
-                    };
-                    waiting = Some((id, now() + START_SYNC_SECS.min(config.start_timeout)));
-                    if let Some((id, synchronized)) = due(&mut waiting, subscribed, &state) {
-                        send_start(&mut state, &id, synchronized, &client, &request, &config, inventory.as_ref());
-                        log_phase(&printer, &mut last_phase, &state);
+                        Some(LinkEvent::Publish(_)) => {}
+                        Some(LinkEvent::Disconnected(reason, detail)) => break (reason, detail),
+                        None => break ("closed", None),
+                    },
+                    Some(command) = starts.recv() => {
+                        let command = match command {
+                            Request::Snapshot { response } => {
+                                let _ = response.send(manual_snapshot(&printer, &state, &client, &request, subscribed).await);
+                                continue;
+                            }
+                            Request::Control { message, response } => {
+                                if subscribed {
+                                    let payload = message.payload.to_string();
+                                    let queued = client.try_publish(&request, QoS::AtMostOnce, false, payload.clone()).is_ok();
+                                    crate::journal::request(&printer, state.lock().await.epoch, payload.as_bytes(), queued);
+                                    if queued { pending.push((message, response, now())); }
+                                    else { let _ = response.send(Err(Error::Unavailable("Control was not queued; check the printer connection"))); }
+                                } else {
+                                    let _ = response.send(Err(Error::Conflict("Printer is not connected; check its power and network")));
+                                }
+                                continue;
+                            }
+                            other => other,
+                        };
+                        let mut state = state.lock().await;
+                        let status=state.status(now());
+                        let id=match command {
+                            Request::Start(id) => id,
+                            Request::Snapshot { .. } | Request::Control { .. } => unreachable!("handled before locking"),
+                            Request::AutoRefill{enabled,epoch,response} => {
+                                let result=if response.is_closed() || !subscribed || state.epoch!=epoch || !status.synchronized || status.auto_refill.supported!=Some(true) {
+                                    Err(Error::Conflict("Printer connection or auto refill support changed"))
+                                } else {
+                                    queue_refill(&client,&request,enabled,&printer,state.epoch)
+                                };
+                                let _=response.send(result);
+                                continue;
+                            },
+                        };
+                        waiting = Some((id, now() + START_SYNC_SECS.min(config.start_timeout)));
+                        if let Some((id, synchronized)) = due(&mut waiting, subscribed, &state) {
+                            send_start(&mut state, &id, synchronized, &client, &request, &config, inventory.as_ref());
+                            log_phase(&printer, &mut last_phase, &state);
+                        }
                     }
-                }
-                _ = tick.tick() => {
-                    expire(&mut pending, now(), "No reply from the printer within 10 seconds; check the reported state");
-                    let mut state = state.lock().await;
-                    let synchronized = state.status(now()).synchronized;
-                    let mut timed_out = false;
-                    if let Some(start) = &mut state.start {
-                        let pending = matches!(start.phase, Phase::AwaitingConfirmation | Phase::Accepted | Phase::Printing | Phase::Paused);
-                        start.tick(now(), config.start_timeout);
-                        if !synchronized { start.disconnected(); }
-                        timed_out = pending && start.phase == Phase::Unknown;
+                    _ = tick.tick() => {
+                        expire(&mut pending, now(), "No reply from the printer within 10 seconds; check the reported state");
+                        let (synchronized, timed_out) = {
+                            let mut state = state.lock().await;
+                            let synchronized = state.status(now()).synchronized;
+                            let mut timed_out = false;
+                            if let Some(start) = &mut state.start {
+                                let pending = matches!(start.phase, Phase::AwaitingConfirmation | Phase::Accepted | Phase::Printing | Phase::Paused);
+                                start.tick(now(), config.start_timeout);
+                                if !synchronized { start.disconnected(); }
+                                timed_out = pending && start.phase == Phase::Unknown;
+                            }
+                            persist(inventory.as_ref(), &mut state);
+                            log_phase(&printer, &mut last_phase, &state);
+                            if let Some((id, synchronized)) = due(&mut waiting, subscribed, &state) {
+                                send_start(&mut state, &id, synchronized, &client, &request, &config, inventory.as_ref());
+                                log_phase(&printer, &mut last_phase, &state);
+                            }
+                            (synchronized, timed_out)
+                        };
+                        // Drop this client's queue so timed-out writes cannot be sent later.
+                        if timed_out { break (if synchronized { "start_timeout" } else { "unsynchronized" }, None); }
+                        match sync_watch.evaluate(subscribed, synchronized, std::time::Instant::now()) {
+                            SyncAction::None => {}
+                            SyncAction::RequestSnapshot => {
+                                if !snapshot(&printer, &state, &client, &request, "refresh").await {
+                                    break ("publish", None);
+                                }
+                            }
+                            SyncAction::Reconnect => break ("sync_timeout", None),
+                        }
                     }
-                    persist(inventory.as_ref(), &mut state);
-                    log_phase(&printer, &mut last_phase, &state);
-                    if let Some((id, synchronized)) = due(&mut waiting, subscribed, &state) {
-                        send_start(&mut state, &id, synchronized, &client, &request, &config, inventory.as_ref());
-                        log_phase(&printer, &mut last_phase, &state);
-                    }
-                    // Drop this client's queue so timed-out writes cannot be sent later.
-                    if timed_out { break (if synchronized { "start_timeout" } else { "unsynchronized" }, None); }
-                }
-                _ = refresh.tick() => {
-                    if subscribed && !state.lock().await.status(now()).synchronized && !snapshot(&printer, &state, &client, &request, "refresh").await { break ("publish", None); }
                 }
             }
         };
@@ -1677,7 +1812,7 @@ async fn run(
             inventory.as_ref(),
             &mut last_phase,
         );
-        tokio::time::sleep(Duration::from_secs(5)).await;
+        tokio::time::sleep(RECONNECT_DELAY).await;
     }
 }
 
@@ -2054,5 +2189,570 @@ mod classification_tests {
         );
         assert_eq!(save_kind(&Error::Io(std::io::Error::other("x"))), "io");
         assert_eq!(save_kind(&Error::NotFound), "other");
+    }
+}
+
+#[cfg(test)]
+mod reconnect_sync_tests {
+    use super::*;
+    use rustls::{
+        ServerConfig, ServerConnection, StreamOwned,
+        pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
+        sign::{CertifiedKey, SingleCertAndKey},
+    };
+    use std::{
+        io::{self, Read, Write},
+        net::TcpListener,
+        sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+        thread,
+    };
+
+    const FULL_REPORT: &[u8] =
+        br#"{"print":{"command":"push_status","msg":0,"gcode_state":"IDLE","print_error":0}}"#;
+
+    fn sleep_while_running(duration: Duration, stopped: &AtomicBool) -> bool {
+        let deadline = std::time::Instant::now() + duration;
+        while std::time::Instant::now() < deadline {
+            if stopped.load(Ordering::SeqCst) {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        !stopped.load(Ordering::SeqCst)
+    }
+
+    #[test]
+    fn sync_watch_retries_pushall_and_times_out_for_initial_sync_and_stale() {
+        let mut watch = SyncWatch::default();
+        let t0 = std::time::Instant::now();
+
+        assert_eq!(
+            watch.evaluate(false, false, t0),
+            SyncAction::None,
+            "unsubscribed connection does not request snapshots"
+        );
+
+        watch.subscribed(t0);
+        assert_eq!(
+            watch.evaluate(true, false, t0 + Duration::from_millis(4_999)),
+            SyncAction::None,
+            "initial retry waits for the retry interval"
+        );
+        assert_eq!(
+            watch.evaluate(true, false, t0 + Duration::from_secs(5)),
+            SyncAction::RequestSnapshot,
+            "first retry fires at 5 seconds"
+        );
+        assert_eq!(
+            watch.evaluate(true, false, t0 + Duration::from_millis(9_999)),
+            SyncAction::None,
+            "second retry waits 5 seconds after the first"
+        );
+        assert_eq!(
+            watch.evaluate(true, false, t0 + Duration::from_secs(10)),
+            SyncAction::RequestSnapshot,
+            "second retry fires at 10 seconds"
+        );
+        assert_eq!(
+            watch.evaluate(true, false, t0 + Duration::from_secs(15)),
+            SyncAction::RequestSnapshot,
+            "third retry fires at 15 seconds"
+        );
+        assert_eq!(
+            watch.evaluate(true, false, t0 + Duration::from_millis(19_999)),
+            SyncAction::None,
+            "reconnect waits until the sync timeout"
+        );
+        assert_eq!(
+            watch.evaluate(true, false, t0 + Duration::from_secs(20)),
+            SyncAction::Reconnect,
+            "unanswered subscription reconnects at 20 seconds without an extra publish"
+        );
+
+        // Synchronizing clears all timers so a later stale transition starts fresh.
+        let t1 = t0 + Duration::from_secs(25);
+        assert_eq!(
+            watch.evaluate(true, true, t1),
+            SyncAction::None,
+            "synchronized connection takes no action"
+        );
+
+        // Becoming stale requests pushall immediately rather than waiting 5 minutes.
+        let t_stale = t1 + Duration::from_mins(1);
+        assert_eq!(
+            watch.evaluate(true, false, t_stale),
+            SyncAction::RequestSnapshot,
+            "stale connection requests pushall immediately"
+        );
+        assert_eq!(
+            watch.evaluate(true, false, t_stale + Duration::from_millis(4_999)),
+            SyncAction::None,
+            "stale retry respects the retry interval"
+        );
+        assert_eq!(
+            watch.evaluate(true, false, t_stale + Duration::from_secs(5)),
+            SyncAction::RequestSnapshot,
+            "stale connection retries pushall after 5 seconds"
+        );
+        assert_eq!(
+            watch.evaluate(true, false, t_stale + Duration::from_secs(20)),
+            SyncAction::Reconnect,
+            "unrecovered stale connection reconnects at 20 seconds"
+        );
+
+        // Recovering via synchronized() resets timers immediately even before the next tick.
+        watch.synchronized();
+        let t_again = t_stale + Duration::from_secs(30);
+        assert_eq!(
+            watch.evaluate(true, false, t_again),
+            SyncAction::RequestSnapshot,
+            "dropping out of sync after recovery triggers an immediate retry again"
+        );
+    }
+
+    fn mqtt_packet(header: u8, body: &[u8]) -> Vec<u8> {
+        let mut bytes = vec![header];
+        let mut length = body.len();
+        loop {
+            let digit = u8::try_from(length % 128).expect("length digit fits in u8");
+            length /= 128;
+            bytes.push(digit | if length == 0 { 0 } else { 128 });
+            if length == 0 {
+                break;
+            }
+        }
+        bytes.extend_from_slice(body);
+        bytes
+    }
+
+    fn read_mqtt_packet(peer: &mut impl Read) -> io::Result<(u8, Vec<u8>)> {
+        let mut header = [0];
+        peer.read_exact(&mut header)?;
+        let mut length = 0usize;
+        for shift in [0, 7, 14, 21] {
+            let mut digit = [0];
+            peer.read_exact(&mut digit)?;
+            length |= usize::from(digit[0] & 127) << shift;
+            if digit[0] & 128 == 0 {
+                let mut body = vec![0; length];
+                peer.read_exact(&mut body)?;
+                return Ok((header[0], body));
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid MQTT packet length",
+        ))
+    }
+
+    fn publish_packet(topic: &str, payload: &[u8]) -> Vec<u8> {
+        let mut body = u16::try_from(topic.len())
+            .expect("topic fits in u16")
+            .to_be_bytes()
+            .to_vec();
+        body.extend_from_slice(topic.as_bytes());
+        body.extend_from_slice(payload);
+        mqtt_packet(0x30, &body)
+    }
+
+    struct DelayedBroker {
+        port: u16,
+        accepts: Arc<AtomicUsize>,
+        pushalls: Arc<AtomicUsize>,
+        stopped: Arc<AtomicBool>,
+        handle: Option<thread::JoinHandle<()>>,
+    }
+
+    impl DelayedBroker {
+        fn serve_connection(
+            raw: std::net::TcpStream,
+            tls_config: &Arc<ServerConfig>,
+            delays: (Duration, Duration),
+            topics: (&str, &str),
+            pushalls: &AtomicUsize,
+            stopped: &AtomicBool,
+        ) {
+            let (tls_delay, connack_delay) = delays;
+            let (report_topic, request_topic) = topics;
+            if !sleep_while_running(tls_delay, stopped) {
+                return;
+            }
+            let _ = raw.set_read_timeout(Some(Duration::from_secs(3)));
+            let _ = raw.set_write_timeout(Some(Duration::from_secs(3)));
+            let mut stream = StreamOwned::new(
+                ServerConnection::new(tls_config.clone()).expect("server TLS builds"),
+                raw,
+            );
+            while stream.conn.is_handshaking() {
+                if stream.conn.complete_io(&mut stream.sock).is_err() {
+                    return;
+                }
+            }
+            let Ok((0x10, _)) = read_mqtt_packet(&mut stream) else {
+                return;
+            };
+            if !sleep_while_running(connack_delay, stopped) {
+                return;
+            }
+            if stream.write_all(&[0x20, 2, 0, 0]).is_err() {
+                return;
+            }
+            let Ok((0x82, body)) = read_mqtt_packet(&mut stream) else {
+                return;
+            };
+            if body.len() < 2 || stream.write_all(&[0x90, 3, body[0], body[1], 0]).is_err() {
+                return;
+            }
+            let _ = stream
+                .sock
+                .set_read_timeout(Some(Duration::from_millis(50)));
+            while !stopped.load(Ordering::SeqCst) {
+                let (header, body) = match read_mqtt_packet(&mut stream) {
+                    Ok(packet) => packet,
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                        ) =>
+                    {
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                if header == 0xc0 {
+                    if stream.write_all(&[0xd0, 0]).is_err() {
+                        break;
+                    }
+                    continue;
+                }
+                if header == 0x30 && body.len() >= 2 {
+                    let len = usize::from(u16::from_be_bytes([body[0], body[1]]));
+                    if body.get(2..2 + len) == Some(request_topic.as_bytes())
+                        && let Ok(val) =
+                            serde_json::from_slice::<serde_json::Value>(&body[2 + len..])
+                        && val["pushing"]["command"] == "pushall"
+                    {
+                        pushalls.fetch_add(1, Ordering::SeqCst);
+                        if stream
+                            .write_all(&publish_packet(report_topic, FULL_REPORT))
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        fn start(
+            cert: &std::path::Path,
+            key: &std::path::Path,
+            serial: &str,
+            tls_delay: Duration,
+            connack_delay: Duration,
+        ) -> Self {
+            let provider = rustls::crypto::ring::default_provider();
+            let certs = CertificateDer::pem_file_iter(cert)
+                .expect("cert file readable")
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .expect("cert valid");
+            let private = provider
+                .key_provider
+                .load_private_key(PrivateKeyDer::from_pem_file(key).expect("key readable"))
+                .expect("key valid");
+            let tls_config = Arc::new(
+                ServerConfig::builder_with_provider(Arc::new(provider))
+                    .with_protocol_versions(&[&rustls::version::TLS12])
+                    .expect("TLS 1.2 supported")
+                    .with_no_client_auth()
+                    .with_cert_resolver(Arc::new(SingleCertAndKey::from(CertifiedKey::new(
+                        certs, private,
+                    )))),
+            );
+            let listener = TcpListener::bind("127.0.0.1:0").expect("listener binds");
+            listener
+                .set_nonblocking(true)
+                .expect("listener becomes nonblocking");
+            let port = listener.local_addr().expect("listener address").port();
+            let accepts = Arc::new(AtomicUsize::new(0));
+            let pushalls = Arc::new(AtomicUsize::new(0));
+            let stopped = Arc::new(AtomicBool::new(false));
+            let accepts_bg = accepts.clone();
+            let pushalls_bg = pushalls.clone();
+            let stopped_bg = stopped.clone();
+            let report_topic = format!("device/{serial}/report");
+            let request_topic = format!("device/{serial}/request");
+
+            let handle = thread::spawn(move || {
+                while !stopped_bg.load(Ordering::SeqCst) {
+                    let raw = match listener.accept() {
+                        Ok((raw, _)) => raw,
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(10));
+                            continue;
+                        }
+                        Err(_) => break,
+                    };
+                    accepts_bg.fetch_add(1, Ordering::SeqCst);
+                    Self::serve_connection(
+                        raw,
+                        &tls_config,
+                        (tls_delay, connack_delay),
+                        (&report_topic, &request_topic),
+                        &pushalls_bg,
+                        &stopped_bg,
+                    );
+                }
+            });
+
+            Self {
+                port,
+                accepts,
+                pushalls,
+                stopped,
+                handle: Some(handle),
+            }
+        }
+    }
+
+    impl Drop for DelayedBroker {
+        fn drop(&mut self) {
+            self.stopped.store(true, Ordering::SeqCst);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    fn test_config(dir: &std::path::Path, port: u16) -> (Config, PathBuf, PathBuf) {
+        let pem = dir.join("peer.pem");
+        let key = dir.join("peer.key");
+        let output = std::process::Command::new("openssl")
+            .args([
+                "req",
+                "-config",
+                "/dev/null",
+                "-x509",
+                "-newkey",
+                "ec",
+                "-pkeyopt",
+                "ec_paramgen_curve:P-256",
+                "-nodes",
+                "-days",
+                "1",
+                "-subj",
+                "/CN=isolated-printer",
+                "-out",
+            ])
+            .arg(&pem)
+            .arg("-keyout")
+            .arg(&key)
+            .output()
+            .expect("openssl runs");
+        assert!(output.status.success(), "certificate generation failed");
+        let config = Config {
+            ip: "127.0.0.1".parse().expect("loopback IP parses"),
+            port,
+            ftps_port: 990,
+            camera_port: 6000,
+            start_timeout: 600,
+            serial: "TESTSERIAL".into(),
+            access_code: "test-only-secret".into(),
+            certificate: Certificate::File(pem.clone()),
+            machine: crate::profiles::PRINTER.into(),
+            nozzle_diameter: "0.4".into(),
+            nozzle_material: "unknown".into(),
+        };
+        (config, pem, key)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn delayed_tls_handshake_connects_on_first_attempt_without_tick_cancellation() {
+        let dir = tempfile::tempdir().expect("tempdir creates");
+        let (mut config, pem, key) = test_config(dir.path(), 1);
+        let broker = DelayedBroker::start(
+            &pem,
+            &key,
+            &config.serial,
+            Duration::from_millis(1500),
+            Duration::ZERO,
+        );
+        config.port = broker.port;
+
+        let printer = Printer::new(Some(config), None).expect("printer starts");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+        while tokio::time::Instant::now() < deadline {
+            if printer.status().await.ready_to_print {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let diag = printer.diagnostics().await;
+        assert!(
+            diag.status.ready_to_print,
+            "printer should synchronize across a 1.5s TLS handshake; connection={}, accepts={}, disconnect_reason={:?}",
+            diag.status.connection,
+            broker.accepts.load(Ordering::SeqCst),
+            diag.link.disconnect_reason
+        );
+        assert_eq!(
+            broker.accepts.load(Ordering::SeqCst),
+            1,
+            "connection must succeed on the first attempt without 1s tick cancellation"
+        );
+        assert!(
+            broker.pushalls.load(Ordering::SeqCst) >= 1,
+            "initial pushall must be sent after SubAck"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn delayed_connack_connects_on_first_attempt_without_tick_cancellation() {
+        let dir = tempfile::tempdir().expect("tempdir creates");
+        let (mut config, pem, key) = test_config(dir.path(), 1);
+        let broker = DelayedBroker::start(
+            &pem,
+            &key,
+            &config.serial,
+            Duration::ZERO,
+            Duration::from_millis(1500),
+        );
+        config.port = broker.port;
+
+        let printer = Printer::new(Some(config), None).expect("printer starts");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+        while tokio::time::Instant::now() < deadline {
+            if printer.status().await.ready_to_print {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let diag = printer.diagnostics().await;
+        assert!(
+            diag.status.ready_to_print,
+            "printer should synchronize across a 1.5s CONNACK delay; connection={}, accepts={}",
+            diag.status.connection,
+            broker.accepts.load(Ordering::SeqCst)
+        );
+        assert_eq!(
+            broker.accepts.load(Ordering::SeqCst),
+            1,
+            "CONNACK delay must succeed on the first attempt"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stale_connection_requests_pushall_without_waiting_five_minutes_and_recovers() {
+        let dir = tempfile::tempdir().expect("tempdir creates");
+        let (mut config, pem, key) = test_config(dir.path(), 1);
+        let broker =
+            DelayedBroker::start(&pem, &key, &config.serial, Duration::ZERO, Duration::ZERO);
+        config.port = broker.port;
+
+        let printer = Printer::new(Some(config), None).expect("printer starts");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            if printer.status().await.ready_to_print {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            printer.status().await.ready_to_print,
+            "initial connection must reach ready_to_print"
+        );
+        let before_pushalls = broker.pushalls.load(Ordering::SeqCst);
+        let before_epoch = printer.diagnostics().await.epoch;
+
+        // Age the last applied full report past MAX_AGE_SECS so the connection becomes stale.
+        {
+            let mut state = printer.state.lock().await;
+            let stale_at = now().saturating_sub(crate::printer_state::MAX_AGE_SECS + 1);
+            assert!(
+                state.apply(FULL_REPORT, stale_at),
+                "backdated full report applies cleanly"
+            );
+            assert_eq!(
+                state.status(now()).connection,
+                "stale",
+                "connection must enter stale state"
+            );
+        }
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+        while tokio::time::Instant::now() < deadline {
+            if broker.pushalls.load(Ordering::SeqCst) > before_pushalls
+                && printer.status().await.ready_to_print
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let diag = printer.diagnostics().await;
+        assert!(
+            broker.pushalls.load(Ordering::SeqCst) > before_pushalls,
+            "stale connection must re-request pushall without waiting 5 minutes"
+        );
+        assert!(
+            diag.status.ready_to_print,
+            "stale connection must recover once the full report arrives"
+        );
+        assert_eq!(
+            diag.epoch, before_epoch,
+            "stale recovery succeeded on the existing connection"
+        );
+        assert_eq!(
+            diag.observation["snapshot_request"]["trigger"], "refresh",
+            "stale pushall retry records refresh trigger"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dropping_printer_aborts_dedicated_event_pump_task_and_closes_socket() {
+        let dir = tempfile::tempdir().expect("tempdir creates");
+        let (mut config, _, _) = test_config(dir.path(), 1);
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listener binds");
+        config.port = listener.local_addr().expect("listener address").port();
+
+        let (accepted_tx, accepted_rx) = oneshot::channel();
+        let (closed_tx, closed_rx) = oneshot::channel();
+        let server = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().expect("client connects");
+            let _ = accepted_tx.send(());
+            let _ = sock.set_read_timeout(Some(Duration::from_secs(4)));
+            let mut buf = [0u8; 256];
+            loop {
+                match sock.read(&mut buf) {
+                    Ok(0) => {
+                        let _ = closed_tx.send(true);
+                        return;
+                    }
+                    Ok(_) => {}
+                    Err(_) => {
+                        let _ = closed_tx.send(false);
+                        return;
+                    }
+                }
+            }
+        });
+
+        let printer = Printer::new(Some(config), None).expect("printer starts");
+        tokio::time::timeout(Duration::from_secs(3), accepted_rx)
+            .await
+            .expect("printer initiates TCP connection")
+            .expect("accepted signal received");
+
+        // Dropping Printer aborts `run`, whose `EventPump::drop` must immediately abort `poll()`.
+        drop(printer);
+
+        let closed = tokio::time::timeout(Duration::from_secs(2), closed_rx)
+            .await
+            .expect("socket closes promptly after Printer drop")
+            .expect("close result received");
+        assert!(
+            closed,
+            "peer must observe clean EOF promptly when EventPump is aborted"
+        );
+        server.join().expect("server thread finishes cleanly");
     }
 }

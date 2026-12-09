@@ -214,7 +214,7 @@ AMS IDは0〜255を保持し、各trayは0〜3です。在席ビットで確認�
 
 部分更新では未報告の値を保持し、トレイはIDごとに更新します。全状態の受信では以前の値をリセットします。
 通信断では印刷可能の判定を解除し、再接続後も新しい全状態を要求します。以前の要求は再送しません。
-再接続は5秒おきです。接続中に未同期・情報不足となった場合は、5分おきに全状態を再要求します。
+再接続は5秒おき、接続タイムアウトは8秒です。購読済みで未同期または`stale`となった場合は5秒おきに全状態を再要求し、20秒同期できなければ接続を切り直します。
 報告が60秒以上途切れた状態は`stale`です。その後に差分だけを受けても同期完了へ戻しません。
 
 ## 本体の操作API
@@ -321,7 +321,7 @@ curl 'http://127.0.0.1:3000/api/journal?printer=p1&kind=report&limit=20'
 状態変化は`printer`、`job`、`attempt`、接続`epoch`で関連付けられます。
 
 - `P1 MQTT connected`、`P1 status synchronized`（再接続までの失敗数`failures`、本体の状態とエラー）。
-- `P1 MQTT disconnected`は理由`reason`（`closed`、`timeout`、`refused`、`auth`、`tls`、`unreachable`、`keepalive`、`protocol`、`io`、`subscribe`、`publish`、`start_timeout`、`unsynchronized`）付きです。同じ理由の繰り返しは、初回・理由の変化・10分ごとの集約だけを記録します。
+- `P1 MQTT disconnected`は理由`reason`（`closed`、`timeout`、`refused`、`auth`、`tls`、`unreachable`、`keepalive`、`protocol`、`io`、`subscribe`、`publish`、`start_timeout`、`sync_timeout`、`unsynchronized`）付きです。同じ理由の繰り返しは、初回・理由の変化・10分ごとの集約だけを記録します。
 - `Print attempt phase changed`（`from`、`to`、理由）、`Queue recovery decision changed`（可否と理由）。
 - `Print observation could not be saved`／`saved again`、`AMS observation ...`（保存失敗の分類と回復）。
 - `FTPS transfer failed`（失敗段階`stage`）。

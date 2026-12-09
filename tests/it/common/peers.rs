@@ -146,7 +146,11 @@ pub struct Peer {
     pub port: u16,
     pub records: Arc<Mutex<Records>>,
     pub actions: Sender<Action>,
+    pub accepts: Arc<AtomicUsize>,
     pub tls_failures: Arc<AtomicUsize>,
+    pub tls_delay: Arc<Mutex<Duration>>,
+    pub connack_delay: Arc<Mutex<Duration>>,
+    pub ignore_pushalls: Arc<AtomicUsize>,
     pub received: Arc<AtomicBool>,
     pub allow_options: Arc<AtomicBool>,
     pub gate: Arc<AtomicBool>,
@@ -182,7 +186,11 @@ impl Peer {
                 .port(),
             records: Arc::default(),
             actions,
+            accepts: Arc::default(),
             tls_failures: Arc::default(),
+            tls_delay: Arc::new(Mutex::new(Duration::ZERO)),
+            connack_delay: Arc::new(Mutex::new(Duration::ZERO)),
+            ignore_pushalls: Arc::default(),
             received: Arc::default(),
             allow_options: Arc::default(),
             gate: Arc::default(),
@@ -192,67 +200,23 @@ impl Peer {
             thread: None,
             serial: serial.to_owned(),
         };
-        let records = peer.records.clone();
-        let stopped = peer.stopped.clone();
-        let failures = peer.tls_failures.clone();
-        let received = peer.received.clone();
-        let gate = peer.gate.clone();
-        let serial = serial.to_owned();
-        let allow_options = peer.allow_options.clone();
-        let pushall_reply = peer.pushall_reply.clone();
-        let control_reply = peer.control_reply.clone();
+        let shared = PeerShared {
+            records: peer.records.clone(),
+            stopped: peer.stopped.clone(),
+            accepts: peer.accepts.clone(),
+            failures: peer.tls_failures.clone(),
+            tls_delay: peer.tls_delay.clone(),
+            connack_delay: peer.connack_delay.clone(),
+            ignore_pushalls: peer.ignore_pushalls.clone(),
+            received: peer.received.clone(),
+            gate: peer.gate.clone(),
+            serial: serial.to_owned(),
+            allow_options: peer.allow_options.clone(),
+            pushall_reply: peer.pushall_reply.clone(),
+            control_reply: peer.control_reply.clone(),
+        };
         peer.thread = Some(thread::spawn(move || {
-            while !stopped.load(Ordering::SeqCst) {
-                match socket.accept() {
-                    Ok((raw, _)) => {
-                        let Ok(mut stream) = tls(raw, &config) else {
-                            failures.fetch_add(1, Ordering::SeqCst);
-                            continue;
-                        };
-                        let outcome = if ftp {
-                            ftp_session(
-                                &mut stream,
-                                &config,
-                                &rx,
-                                &records,
-                                &stopped,
-                                &received,
-                                &gate,
-                            )
-                        } else {
-                            mqtt_session(
-                                &mut stream,
-                                &serial,
-                                &rx,
-                                &records,
-                                &stopped,
-                                &allow_options,
-                                (&pushall_reply, &control_reply),
-                            )
-                        };
-                        if let Err(e) = outcome
-                            && !normal_end(&e)
-                        {
-                            records
-                                .lock()
-                                .expect("peer records mutex is not poisoned")
-                                .errors
-                                .push(e.to_string());
-                        }
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(10));
-                    }
-                    Err(e) => {
-                        records
-                            .lock()
-                            .expect("peer records mutex is not poisoned")
-                            .errors
-                            .push(e.to_string());
-                        break;
-                    }
-                }
-            }
+            serve_peer(&socket, &config, ftp, &rx, &shared);
         }));
         peer
     }
@@ -333,18 +297,96 @@ impl Drop for Peer {
         }
     }
 }
+struct PeerShared {
+    records: Arc<Mutex<Records>>,
+    stopped: Arc<AtomicBool>,
+    accepts: Arc<AtomicUsize>,
+    failures: Arc<AtomicUsize>,
+    tls_delay: Arc<Mutex<Duration>>,
+    connack_delay: Arc<Mutex<Duration>>,
+    ignore_pushalls: Arc<AtomicUsize>,
+    received: Arc<AtomicBool>,
+    gate: Arc<AtomicBool>,
+    serial: String,
+    allow_options: Arc<AtomicBool>,
+    pushall_reply: Arc<Mutex<Option<Vec<u8>>>>,
+    control_reply: Arc<Mutex<Option<String>>>,
+}
+fn serve_peer(
+    socket: &TcpListener,
+    config: &Arc<ServerConfig>,
+    ftp: bool,
+    rx: &Receiver<Action>,
+    shared: &PeerShared,
+) {
+    while !shared.stopped.load(Ordering::SeqCst) {
+        match socket.accept() {
+            Ok((raw, _)) => {
+                shared.accepts.fetch_add(1, Ordering::SeqCst);
+                let delay = *shared
+                    .tls_delay
+                    .lock()
+                    .expect("tls_delay mutex is not poisoned");
+                if !sleep_while_running(delay, &shared.stopped) {
+                    break;
+                }
+                let Ok(mut stream) = tls(raw, config) else {
+                    shared.failures.fetch_add(1, Ordering::SeqCst);
+                    continue;
+                };
+                let outcome = if ftp {
+                    ftp_session(
+                        &mut stream,
+                        config,
+                        rx,
+                        &shared.records,
+                        &shared.stopped,
+                        &shared.received,
+                        &shared.gate,
+                    )
+                } else {
+                    mqtt_session(&mut stream, rx, shared)
+                };
+                if let Err(e) = outcome
+                    && !normal_end(&e)
+                {
+                    shared
+                        .records
+                        .lock()
+                        .expect("peer records mutex is not poisoned")
+                        .errors
+                        .push(e.to_string());
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => {
+                shared
+                    .records
+                    .lock()
+                    .expect("peer records mutex is not poisoned")
+                    .errors
+                    .push(e.to_string());
+                break;
+            }
+        }
+    }
+}
+fn sleep_while_running(duration: Duration, stopped: &AtomicBool) -> bool {
+    let deadline = std::time::Instant::now() + duration;
+    while std::time::Instant::now() < deadline {
+        if stopped.load(Ordering::SeqCst) {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    !stopped.load(Ordering::SeqCst)
+}
 fn invalid(text: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, text)
 }
-fn mqtt_session(
-    peer: &mut Tls,
-    serial: &str,
-    actions: &Receiver<Action>,
-    records: &Mutex<Records>,
-    stopped: &AtomicBool,
-    allow_options: &AtomicBool,
-    (pushall_reply, control_reply): (&Mutex<Option<Vec<u8>>>, &Mutex<Option<String>>),
-) -> io::Result<()> {
+fn mqtt_handshake(peer: &mut Tls, shared: &PeerShared) -> io::Result<Option<(Vec<u8>, String)>> {
     let (header, login) = read_packet(peer)?;
     if header != 0x10
         || !login.windows(4).any(|w| w == b"bblp")
@@ -353,9 +395,16 @@ fn mqtt_session(
     {
         return Err(invalid("unexpected MQTT login"));
     }
+    let delay = *shared
+        .connack_delay
+        .lock()
+        .expect("connack_delay mutex is not poisoned");
+    if !sleep_while_running(delay, &shared.stopped) {
+        return Ok(None);
+    }
     peer.write_all(&[0x20, 2, 0, 0])?;
     let (header, body) = read_packet(peer)?;
-    let report = format!("device/{serial}/report");
+    let report = format!("device/{}/report", shared.serial);
     if header != 0x82
         || body.len() < 2
         || !body.windows(report.len()).any(|w| w == report.as_bytes())
@@ -365,6 +414,19 @@ fn mqtt_session(
     peer.write_all(&[0x90, 3, body[0], body[1], 0])?;
     peer.sock
         .set_read_timeout(Some(Duration::from_millis(50)))?;
+    Ok(Some((login, report)))
+}
+fn mqtt_session(peer: &mut Tls, actions: &Receiver<Action>, shared: &PeerShared) -> io::Result<()> {
+    let Some((login, report)) = mqtt_handshake(peer, shared)? else {
+        return Ok(());
+    };
+    let serial = shared.serial.as_str();
+    let records = &shared.records;
+    let stopped = &shared.stopped;
+    let allow_options = &shared.allow_options;
+    let ignore_pushalls = &shared.ignore_pushalls;
+    let pushall_reply = &shared.pushall_reply;
+    let control_reply = &shared.control_reply;
     while !stopped.load(Ordering::SeqCst) {
         match actions.try_recv() {
             Ok(Action::Disconnect) => return Ok(()),
@@ -411,7 +473,12 @@ fn mqtt_session(
                 return Err(invalid("invalid pushall"));
             }
             seen.requests.push(value);
-            if let Some(reply) = pushall_reply.lock().expect("mutex is not poisoned").clone() {
+            let ignored = ignore_pushalls
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_ok();
+            if !ignored
+                && let Some(reply) = pushall_reply.lock().expect("mutex is not poisoned").clone()
+            {
                 publish(peer, &report, &reply)?;
             }
         } else if value["print"]["command"] == "print_option"

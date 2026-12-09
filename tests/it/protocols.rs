@@ -346,6 +346,181 @@ fn print_start_v3() {
     printer_start("v3");
 }
 
+#[test]
+fn delayed_handshake_and_connack_sync_on_first_attempt() {
+    let mut rig = Rig::new("mqtt-delayed-handshake");
+    *rig.broker
+        .tls_delay
+        .lock()
+        .expect("tls_delay mutex is not poisoned") = Duration::from_millis(1500);
+    *rig.broker
+        .connack_delay
+        .lock()
+        .expect("connack_delay mutex is not poisoned") = Duration::from_millis(200);
+    *rig.broker
+        .pushall_reply
+        .lock()
+        .expect("pushall_reply mutex is not poisoned") =
+        Some(serde_json::to_vec(&rig.full).expect("full report serializes to JSON"));
+    rig.launch();
+    until(
+        || rig.get("/api/printer/status")["ready_to_print"] == true,
+        12,
+    );
+    let diag = rig.get("/api/printers/p1/diagnostics");
+    assert_eq!(
+        rig.broker.accepts.load(Ordering::SeqCst),
+        1,
+        "delayed TLS handshake and CONNACK must connect on the first attempt"
+    );
+    assert!(
+        diag["connection"]["disconnect_reason"].is_null(),
+        "first connection must not disconnect or time out: {diag}"
+    );
+    assert_eq!(
+        diag["connection"]["failures"], 0,
+        "no connection failures should be recorded"
+    );
+    rig.check();
+}
+
+#[test]
+fn unresponsive_broker_times_out_and_keeps_reconnecting() {
+    use std::net::TcpListener;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize},
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("unresponsive listener binds");
+    listener
+        .set_nonblocking(true)
+        .expect("unresponsive listener becomes nonblocking");
+    let port = listener
+        .local_addr()
+        .expect("unresponsive listener has a local address")
+        .port();
+    let accepts = Arc::new(AtomicUsize::new(0));
+    let stopped = Arc::new(AtomicBool::new(false));
+    let accepts_bg = accepts.clone();
+    let stopped_bg = stopped.clone();
+    let server = thread::spawn(move || {
+        let mut held = Vec::new();
+        while !stopped_bg.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    accepts_bg.fetch_add(1, Ordering::SeqCst);
+                    // Hold the socket open without replying so the client hits connection_timeout.
+                    held.push(stream);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(20));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let mut rig = Rig::new("mqtt-connect-timeout");
+    rig.env.insert("P1_MQTT_PORT".into(), port.to_string());
+    rig.launch();
+    until(|| accepts.load(Ordering::SeqCst) >= 1, 10);
+    until(
+        || rig.get("/api/printers/p1/diagnostics")["connection"]["disconnect_reason"] == "timeout",
+        15,
+    );
+    let diag = rig.get("/api/printers/p1/diagnostics");
+    assert_eq!(
+        diag["connection"]["state"], "disconnected",
+        "timed-out connection reports disconnected"
+    );
+    assert!(
+        diag["connection"]["failures"].as_u64().unwrap_or(0) >= 1,
+        "timeout increments failure counter: {diag}"
+    );
+    until(|| accepts.load(Ordering::SeqCst) >= 2, 12);
+    rig.stop(false);
+    stopped.store(true, Ordering::SeqCst);
+    server.join().expect("unresponsive listener thread exits");
+    rig.check();
+}
+
+#[test]
+fn missed_initial_pushall_retries_and_unanswered_sync_reconnects() {
+    let mut rig = Rig::new("mqtt-pushall-retry-and-timeout");
+    rig.broker.ignore_pushalls.store(1, Ordering::SeqCst);
+    *rig.broker
+        .pushall_reply
+        .lock()
+        .expect("pushall_reply mutex is not poisoned") =
+        Some(serde_json::to_vec(&rig.full).expect("full report serializes to JSON"));
+    rig.launch();
+    assert_eq!(
+        rig.get("/api/printer/status")["synchronized"],
+        false,
+        "ignoring the first pushall keeps the printer unsynchronized initially"
+    );
+    until(
+        || rig.get("/api/printer/status")["ready_to_print"] == true,
+        12,
+    );
+    assert_eq!(
+        rig.broker.requests().len(),
+        2,
+        "second pushall retry synchronizes within seconds instead of waiting 5 minutes"
+    );
+    let diag = rig.get("/api/printers/p1/diagnostics");
+    assert_eq!(
+        diag["observation"]["snapshot_request"]["trigger"], "refresh",
+        "automatic retry records the refresh trigger"
+    );
+
+    // Now stop answering pushall entirely across a reconnect and verify sync_timeout reconnects.
+    *rig.broker
+        .pushall_reply
+        .lock()
+        .expect("pushall_reply mutex is not poisoned") = None;
+    let accepts_before_disconnect = rig.broker.accepts.load(Ordering::SeqCst);
+    let requests_before_disconnect = rig.broker.requests().len();
+    rig.broker.action(Action::Disconnect);
+    until(
+        || {
+            rig.broker.accepts.load(Ordering::SeqCst) > accepts_before_disconnect
+                && rig.broker.requests().len() > requests_before_disconnect
+        },
+        15,
+    );
+    let accepts_after_reconnect = rig.broker.accepts.load(Ordering::SeqCst);
+    let requests_after_reconnect = rig.broker.requests().len();
+    until(
+        || {
+            rig.get("/api/printers/p1/diagnostics")["connection"]["disconnect_reason"]
+                == "sync_timeout"
+        },
+        30,
+    );
+    assert!(
+        rig.broker.requests().len() >= requests_after_reconnect + 2,
+        "unsynchronized connection retries pushall multiple times before sync_timeout"
+    );
+
+    // Restore responses so the subsequent reconnect synchronizes cleanly.
+    *rig.broker
+        .pushall_reply
+        .lock()
+        .expect("pushall_reply mutex is not poisoned") =
+        Some(serde_json::to_vec(&rig.full).expect("full report serializes to JSON"));
+    until(
+        || rig.broker.accepts.load(Ordering::SeqCst) > accepts_after_reconnect,
+        15,
+    );
+    until(
+        || rig.get("/api/printer/status")["ready_to_print"] == true,
+        12,
+    );
+    rig.check();
+}
+
 mod codec {
     use crate::common::wire::*;
     use std::io;
